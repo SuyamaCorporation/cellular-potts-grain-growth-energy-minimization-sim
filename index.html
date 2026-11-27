@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>セルラーポッツモデル 粒界成長シミュレーション</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-white min-h-screen flex flex-col items-center p-4">
+
+<h1 class="text-lg font-bold text-center text-cyan-300 mt-4 mb-1">セルラーポッツモデル 粒界成長</h1>
+<p class="text-xs text-gray-400 text-center mb-4">金属焼きなまし — エネルギー最小化による多結晶粒成長</p>
+
+<div class="w-full max-w-lg">
+  <div class="bg-gray-900 rounded-xl p-3 mb-3 flex justify-center">
+    <canvas id="grainCanvas" width="400" height="400" class="rounded" style="max-width:100%" aria-label="粒界成長シミュレーション"></canvas>
+  </div>
+
+  <!-- Controls -->
+  <div class="grid grid-cols-2 gap-3 mb-3">
+    <div class="bg-gray-900 rounded-xl p-3">
+      <label class="text-xs text-gray-400 block mb-1" for="temp-slider">温度 T = <span id="temp-val" class="text-cyan-300 font-bold">1.0</span></label>
+      <input id="temp-slider" type="range" min="0.1" max="5.0" step="0.1" value="1.0" class="w-full" oninput="document.getElementById('temp-val').textContent=parseFloat(this.value).toFixed(1);T=parseFloat(this.value)" aria-label="温度パラメータ">
+    </div>
+    <div class="bg-gray-900 rounded-xl p-3 flex flex-col justify-between">
+      <div class="text-xs text-gray-400">粒の数</div>
+      <div id="grain-count" class="text-2xl font-bold text-cyan-300" aria-live="polite">0</div>
+    </div>
+  </div>
+
+  <div class="grid grid-cols-2 gap-3 mb-3">
+    <div class="bg-gray-900 rounded-xl p-3">
+      <div class="text-xs text-gray-400">ステップ数</div>
+      <div id="step-count" class="text-xl font-bold text-gray-200">0</div>
+    </div>
+    <div class="bg-gray-900 rounded-xl p-3">
+      <div class="text-xs text-gray-400">境界エネルギー</div>
+      <div id="energy-val" class="text-xl font-bold text-yellow-300" aria-live="polite">0</div>
+    </div>
+  </div>
+
+  <div class="flex gap-2 mb-3">
+    <button id="run-btn" onclick="toggleRun()" class="flex-1 bg-cyan-700 hover:bg-cyan-600 font-bold py-3 rounded-xl" aria-label="自動実行・停止">▶ 自動実行</button>
+    <button onclick="stepN(100)" class="bg-gray-700 hover:bg-gray-600 font-bold py-3 px-4 rounded-xl text-sm" aria-label="100ステップ実行">100歩</button>
+    <button onclick="stepN(1000)" class="bg-gray-700 hover:bg-gray-600 font-bold py-3 px-4 rounded-xl text-sm" aria-label="1000ステップ実行">1000歩</button>
+    <button onclick="initGrid()" class="bg-gray-700 hover:bg-gray-600 font-bold py-3 px-4 rounded-xl text-sm" aria-label="リセット">↺</button>
+  </div>
+
+  <div class="bg-gray-900 rounded-xl p-3 text-xs text-gray-400 leading-relaxed">
+    <span class="text-gray-200 font-semibold">原理:</span> メトロポリスアルゴリズムでスピンフリップを試みる。境界(異なる粒ID)を減らす方向が有利。温度Tが高いと確率的揺らぎが大きく、低いと貪欲に境界を縮小。
+  </div>
+</div>
+
+<script>
+const GRID = 80;
+const CELL = 5; // pixels per cell
+const NUM_GRAINS = 60;
+let T = 1.0;
+let grid = new Int16Array(GRID * GRID);
+let colors = [];
+let stepCount = 0;
+let running = false;
+let animId = null;
+
+function hslToRgb(h, s, l) {
+  s /= 100; l /= 100;
+  const k = n => (n + h/30) % 12;
+  const a = s * Math.min(l, 1-l);
+  const f = n => l - a * Math.max(-1, Math.min(k(n)-3, Math.min(9-k(n),1)));
+  return [Math.round(f(0)*255), Math.round(f(8)*255), Math.round(f(4)*255)];
+}
+
+function initGrid() {
+  colors = [];
+  for(let i=0;i<NUM_GRAINS;i++){
+    const h = (i/NUM_GRAINS)*360;
+    colors.push(hslToRgb(h, 70, 55));
+  }
+  // Voronoi-ish seed
+  const seeds = [];
+  for(let i=0;i<NUM_GRAINS;i++){
+    seeds.push({ x: Math.random()*GRID, y: Math.random()*GRID });
+  }
+  for(let y=0;y<GRID;y++) for(let x=0;x<GRID;x++){
+    let minD=Infinity, minI=0;
+    seeds.forEach((s,i)=>{ const d=(x-s.x)**2+(y-s.y)**2; if(d<minD){minD=d;minI=i;} });
+    grid[y*GRID+x] = minI;
+  }
+  stepCount=0;
+  document.getElementById('step-count').textContent='0';
+  draw();
+  updateStats();
+  if(running){ toggleRun(); }
+}
+
+function getNeighbors(x, y) {
+  const ns = [];
+  if(x>0) ns.push(grid[y*GRID+(x-1)]);
+  if(x<GRID-1) ns.push(grid[y*GRID+(x+1)]);
+  if(y>0) ns.push(grid[(y-1)*GRID+x]);
+  if(y<GRID-1) ns.push(grid[(y+1)*GRID+x]);
+  return ns;
+}
+
+function calcLocalEnergy(x, y, spin) {
+  const ns = getNeighbors(x, y);
+  return ns.filter(n => n !== spin).length;
+}
+
+function metropolisStep(n) {
+  for(let i=0;i<n;i++){
+    const x = Math.floor(Math.random()*GRID);
+    const y = Math.floor(Math.random()*GRID);
+    const current = grid[y*GRID+x];
+    const ns = getNeighbors(x,y);
+    if(ns.length===0) continue;
+    const proposed = ns[Math.floor(Math.random()*ns.length)];
+    if(proposed===current) continue;
+    const dE = calcLocalEnergy(x,y,proposed) - calcLocalEnergy(x,y,current);
+    if(dE<=0 || Math.random()<Math.exp(-dE/T)){
+      grid[y*GRID+x]=proposed;
+    }
+  }
+  stepCount+=n;
+  document.getElementById('step-count').textContent=stepCount.toLocaleString();
+}
+
+function draw() {
+  const canvas = document.getElementById('grainCanvas');
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(GRID*CELL, GRID*CELL);
+  for(let y=0;y<GRID;y++) for(let x=0;x<GRID;x++){
+    const spin = grid[y*GRID+x];
+    const [r,g,b] = colors[spin] || [128,128,128];
+    // darken boundary
+    const ns = getNeighbors(x,y);
+    const isBoundary = ns.some(n=>n!==spin);
+    const factor = isBoundary ? 0.4 : 1.0;
+    for(let cy=0;cy<CELL;cy++) for(let cx=0;cx<CELL;cx++){
+      const idx = ((y*CELL+cy)*GRID*CELL+(x*CELL+cx))*4;
+      img.data[idx]=Math.round(r*factor);
+      img.data[idx+1]=Math.round(g*factor);
+      img.data[idx+2]=Math.round(b*factor);
+      img.data[idx+3]=255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function updateStats() {
+  // count unique grains present
+  const present = new Set(grid);
+  document.getElementById('grain-count').textContent = present.size;
+  // boundary energy = number of boundary cells
+  let e=0;
+  for(let y=0;y<GRID;y++) for(let x=0;x<GRID;x++) e+=calcLocalEnergy(x,y,grid[y*GRID+x]);
+  document.getElementById('energy-val').textContent = Math.round(e/2);
+}
+
+function stepN(n) {
+  metropolisStep(n*GRID*GRID/100);
+  draw(); updateStats();
+}
+
+function loop() {
+  if(!running) return;
+  metropolisStep(GRID*GRID*2);
+  draw(); updateStats();
+  animId = requestAnimationFrame(loop);
+}
+
+function toggleRun() {
+  running=!running;
+  document.getElementById('run-btn').textContent = running ? '⏸ 停止' : '▶ 自動実行';
+  if(running) loop();
+  else cancelAnimationFrame(animId);
+}
+
+initGrid();
+</script>
+</body>
+</html>
